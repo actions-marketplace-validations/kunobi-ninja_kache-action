@@ -77997,7 +77997,8 @@ function getTargetFor(platform, arch) {
   if (platform === "darwin" && arch === "x64") return "x86_64-apple-darwin";
   if (platform === "darwin" && arch === "arm64") return "aarch64-apple-darwin";
   if (platform === "win32" && arch === "x64") return "x86_64-pc-windows-msvc";
-  if (platform === "win32" && arch === "arm64") return "aarch64-pc-windows-msvc";
+  if (platform === "win32" && arch === "arm64")
+    return "aarch64-pc-windows-msvc";
 
   throw new Error(`Unsupported platform: ${platform}-${arch}`);
 }
@@ -78043,7 +78044,7 @@ function verifyChecksum(buffer, shaFileContents, name) {
   const actualHash = crypto.createHash("sha256").update(buffer).digest("hex");
   if (actualHash !== expectedHash) {
     throw new Error(
-      `SHA256 mismatch for ${name}: expected ${expectedHash}, got ${actualHash}`
+      `SHA256 mismatch for ${name}: expected ${expectedHash}, got ${actualHash}`,
     );
   }
   return actualHash;
@@ -78072,7 +78073,7 @@ async function downloadAndVerify(version, target) {
   verifyChecksum(
     fs.readFileSync(archivePath),
     fs.readFileSync(shaPath, "utf8"),
-    archiveName
+    archiveName,
   );
   core.info("Checksum verified");
 
@@ -78108,8 +78109,127 @@ function isS3Configured() {
 }
 
 /** Check if GitHub Actions cache should be used */
-function useGitHubCache() {
-  return !isS3Configured() && core.getInput("github-cache") === "true";
+function useGitHubCache(nodeCacheEnabled = isNodeCacheEnabled()) {
+  return (
+    !nodeCacheEnabled &&
+    !isS3Configured() &&
+    core.getInput("github-cache") === "true"
+  );
+}
+
+/** A persistent node cache is safe only when runner placement and the mount
+ * enforce a trust boundary. This fork check is defense in depth. */
+function isNodeCacheEnabled() {
+  return core.getInput("node-cache").trim().toLowerCase() === "true";
+}
+
+function isForkPullRequest() {
+  const pullRequest = github.context.payload?.pull_request;
+  if (!pullRequest) return false;
+  if (pullRequest.head?.repo?.fork === true) return true;
+  const head = pullRequest.head?.repo?.full_name;
+  const base = pullRequest.base?.repo?.full_name;
+  return Boolean(head && base && head !== base);
+}
+
+/** Cache/distribution wrappers the `cc` crate recognizes at the head of a
+ *  CC value. A user who put one there has their own caching stack: wrapping
+ *  it again ("kache sccache cc") would stack two caches — leave it alone. */
+const FOREIGN_CC_WRAPPERS =
+  /^(?:ccache|distcc|sccache|icecc|cachepot|buildcache)(?:\.exe)?(?:\s|$)/i;
+
+/** Prefix a C/C++ compiler command with kache, without double-wrapping and
+ *  without stacking onto a foreign cache wrapper. Returns null when the
+ *  value must be left untouched. */
+function wrapCppCompiler(command, fallback) {
+  const compiler = (command || "").trim() || fallback;
+  if (/^kache(?:\.exe)?(?:\s|$)/i.test(compiler)) return compiler;
+  if (FOREIGN_CC_WRAPPERS.test(compiler)) return null;
+  return `kache ${compiler}`;
+}
+
+/** The runner's own Rust target triple, used to scope CC_<triple> so a
+ *  wrapper never displaces cc-rs's compiler choice for any other target. */
+function hostTargetTriple(platform, arch) {
+  const cpu = arch === "arm64" ? "aarch64" : "x86_64";
+  if (platform === "win32") return `${cpu}-pc-windows-msvc`;
+  if (platform === "darwin") return `${cpu}-apple-darwin`;
+  return `${cpu}-unknown-linux-gnu`;
+}
+
+/** Resolve the environment exported by the opt-in C/C++ cache mode.
+ *
+ *  A bare CC applies to EVERY target, so it replaces the cross compiler
+ *  cc-rs would have picked with the host one, and the build fails on the
+ *  first target-specific flag (kunobi-ninja/kache#823). Nothing here may
+ *  set a bare CC unless the user set one first.
+ *
+ *  On Unix nothing needs setting at all: cc-rs recognises kache in its
+ *  RUSTC_WRAPPER accelerator list (cc >= 1.2.66) and applies it as the
+ *  compiler wrapper AFTER choosing the compiler, so cross targets keep
+ *  their own toolchain and still compile through kache.
+ *
+ *  Windows is the exception: without CC, cc-rs selects MSVC `cl.exe`,
+ *  which kache does not support. It stays explicit there, scoped to the
+ *  runner's own triple so other targets are left alone. */
+function getCppCompilerEnv(platform, env = process.env, arch = os.arch()) {
+  const explicitCc = (env.CC || "").trim();
+  const explicitCxx = (env.CXX || "").trim();
+
+  // An explicitly configured compiler is the user's choice of toolchain,
+  // including which target it builds for. Wrap it where it stands — and
+  // ONLY the ones the user actually set: fabricating the missing one as a
+  // bare default would reintroduce the cross-target override this function
+  // exists to avoid (kunobi-ninja/kache#823). A value already headed by a
+  // foreign cache wrapper (sccache, ccache, …) is the user's own caching
+  // stack and is left untouched.
+  const out = {};
+  if (explicitCc || explicitCxx) {
+    const cc = explicitCc ? wrapCppCompiler(explicitCc, "cc") : null;
+    const cxx = explicitCxx ? wrapCppCompiler(explicitCxx, "c++") : null;
+    if (cc) out.CC = cc;
+    if (cxx) out.CXX = cxx;
+  } else if (platform === "win32") {
+    // Without an explicit compiler the `cc` crate selects MSVC `cl.exe`,
+    // which kache cannot cache; clang-cl is the supported MSVC-driver
+    // mode. Scoped to the runner's own triple so no other target's
+    // compiler choice is displaced.
+    const triple = hostTargetTriple(platform, arch).replace(/-/g, "_");
+    out[`CC_${triple}`] = "kache clang-cl";
+    out[`CXX_${triple}`] = "kache clang-cl";
+  }
+  // `CC_KNOWN_WRAPPER_CUSTOM` teaches older `cc` versions to split a
+  // "kache <compiler>" value into wrapper + compiler (current versions
+  // know kache natively). It is a single user-owned slot: set it only
+  // when this function actually emitted a kache-prefixed value, and never
+  // over a value the user already put there.
+  const emittedKacheValue = Object.values(out).some((v) =>
+    /^kache(?:\.exe)?\s/i.test(v),
+  );
+  if (emittedKacheValue && !(env.CC_KNOWN_WRAPPER_CUSTOM || "").trim()) {
+    out.CC_KNOWN_WRAPPER_CUSTOM = "kache";
+  }
+  return out;
+}
+
+/** CMake compiler-launcher exports for the opt-in C/C++ cache mode.
+ *
+ *  The `cmake` crate asks `cc` for a Tool but passes only the tool's path as
+ *  CMAKE_<LANG>_COMPILER — the wrapper is dropped, so the RUSTC_WRAPPER
+ *  route never reaches CMake-built dependencies (openssl-sys, zstd-sys, …).
+ *  CMake >= 3.17 initializes these from the environment on first configure;
+ *  the launcher runs `<kache> <compiler> <args>` AFTER CMake's own compiler
+ *  selection, so cross toolchains are untouched. A launcher the user
+ *  already configured (sccache, ccache, an explicitly empty one) wins. */
+function getCmakeLauncherEnv(kacheBin, env = process.env) {
+  const out = {};
+  if (env.CMAKE_C_COMPILER_LAUNCHER === undefined) {
+    out.CMAKE_C_COMPILER_LAUNCHER = kacheBin;
+  }
+  if (env.CMAKE_CXX_COMPILER_LAUNCHER === undefined) {
+    out.CMAKE_CXX_COMPILER_LAUNCHER = kacheBin;
+  }
+  return out;
 }
 
 /** Resolve the kache cache dir for an explicit platform/env/home. Mirrors
@@ -78124,14 +78244,104 @@ function getCacheDirFor(platform, env, home) {
   if (platform === "win32")
     return path.join(
       env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
-      "kache"
+      "kache",
     );
   return path.join(home, ".cache", "kache");
 }
 
-/** Get the kache local cache directory (matches kache's default_cache_dir) */
+/** Get the kache local cache directory. An action input takes precedence over
+ *  KACHE_CACHE_DIR so the selected path can be exported consistently to kache. */
 function getCacheDir() {
+  if (process.env.KACHE_EFFECTIVE_CACHE_DIR) {
+    return process.env.KACHE_EFFECTIVE_CACHE_DIR;
+  }
+  const input = core.getInput("cache-dir");
+  if (input) return input;
   return getCacheDirFor(os.platform(), process.env, os.homedir());
+}
+
+const NODE_CACHE_MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024;
+
+/** Verify that the persistent node store is writable and has enough headroom
+ * for a representative Rust build. Operational failures fail open to the
+ * ordinary job-local store; trust-policy failures are rejected by setup. */
+function checkNodeCacheStore(cacheDir, fsApi = __nccwpck_require__(79896)) {
+  const probe = path.join(
+    cacheDir,
+    `.kache-action-probe-${process.pid}-${Date.now()}`,
+  );
+  try {
+    fsApi.mkdirSync(cacheDir, { recursive: true });
+    fsApi.writeFileSync(probe, "ok", { flag: "wx", mode: 0o600 });
+    fsApi.unlinkSync(probe);
+
+    if (typeof fsApi.statfsSync === "function") {
+      const stats = fsApi.statfsSync(cacheDir, { bigint: true });
+      const free = stats.bavail * stats.bsize;
+      if (free < BigInt(NODE_CACHE_MIN_FREE_BYTES)) {
+        return {
+          ok: false,
+          reason: `node cache has only ${free} free bytes (requires ${NODE_CACHE_MIN_FREE_BYTES})`,
+        };
+      }
+    }
+    return { ok: true };
+  } catch (error) {
+    try {
+      fsApi.unlinkSync(probe);
+    } catch {
+      // The probe may not have been created.
+    }
+    return { ok: false, reason: error.message || String(error) };
+  }
+}
+
+function nodeCacheFallbackDir() {
+  const runnerTemp = process.env.RUNNER_TEMP;
+  if (!runnerTemp) {
+    throw new Error("node-cache fallback requires RUNNER_TEMP");
+  }
+  return path.join(runnerTemp, "kache-fallback");
+}
+
+/** Resolve job-owned runtime state separately from a persistent cache store. */
+function getRuntimeDir() {
+  const input = core.getInput("runtime-dir");
+  if (input) return input;
+  if (process.env.KACHE_RUNTIME_DIR) return process.env.KACHE_RUNTIME_DIR;
+
+  const runnerTemp = process.env.RUNNER_TEMP;
+  if (!runnerTemp) {
+    if (isNodeCacheEnabled()) {
+      throw new Error(
+        "node-cache requires RUNNER_TEMP or an explicit runtime-dir",
+      );
+    }
+    return "";
+  }
+  const identity = [
+    process.env.GITHUB_RUN_ID || "run",
+    process.env.GITHUB_RUN_ATTEMPT || "1",
+    process.env.GITHUB_JOB || "job",
+  ]
+    .join("-")
+    .replace(/[^A-Za-z0-9_.-]/g, "_");
+  return path.join(runnerTemp, `kache-runtime-${identity}`);
+}
+
+/** Fail-closed feature probe for Kache releases that understand
+ * KACHE_RUNTIME_DIR. `daemon status` resolves configuration without starting
+ * the daemon and prints the filesystem socket selector on every platform. */
+function daemonStatusUsesRuntimeDir(status, runtimeDir) {
+  if (!status || !runtimeDir) return false;
+  return status.includes(path.join(runtimeDir, "daemon.sock"));
+}
+
+/** v0.15.0 refuses to let a persistent default daemon inherit a remote that
+ * exists only in the current job environment, but predates KACHE_RUNTIME_DIR.
+ * Older releases retain their legacy behaviour; v0.15.1+ supports isolation. */
+function hasUnsafeEnvOnlyDaemonVersion(version) {
+  return /^v?0\.15\.0$/.test((version || "").trim());
 }
 
 /** Build a GitHub Actions cache key from Cargo.lock files and kache version.
@@ -78205,7 +78415,7 @@ async function saveCache() {
 
 /** Get path to kache's event log */
 function getEventLogPath() {
-  return path.join(getCacheDir(), "events.jsonl");
+  return path.join(getRuntimeDir() || getCacheDir(), "events.jsonl");
 }
 
 /** Clear the event log so we only capture this run's events */
@@ -78221,7 +78431,10 @@ function clearEventLog() {
 
 /** Clear the transfer log so we only capture this run's transfers */
 function clearTransferLog() {
-  const logPath = path.join(getCacheDir(), "transfers.jsonl");
+  const logPath = path.join(
+    getRuntimeDir() || getCacheDir(),
+    "transfers.jsonl",
+  );
   try {
     fs.writeFileSync(logPath, "");
     core.info("Cleared kache transfer log");
@@ -78348,7 +78561,7 @@ function buildStatsMarkdown(stats, backend, duration) {
       for (const c of top) {
         const key = c.cache_key ? `\`${c.cache_key.slice(0, 12)}\` ` : "";
         lines.push(
-          `| \`${c.name}\` | ${formatMs(c.elapsed_ms)} | ${formatBytes(c.size)} | ${key}|`
+          `| \`${c.name}\` | ${formatMs(c.elapsed_ms)} | ${formatBytes(c.size)} | ${key}|`,
         );
       }
     } else {
@@ -78356,16 +78569,14 @@ function buildStatsMarkdown(stats, backend, duration) {
       lines.push("|-------|-------------|------|");
       for (const c of top) {
         lines.push(
-          `| \`${c.name}\` | ${formatMs(c.elapsed_ms)} | ${formatBytes(c.size)} |`
+          `| \`${c.name}\` | ${formatMs(c.elapsed_ms)} | ${formatBytes(c.size)} |`,
         );
       }
     }
     if (stats.missedCrates.length > 10) {
       const cols = hasKeys ? 4 : 3;
       const empties = "| ".repeat(cols - 1);
-      lines.push(
-        `| *... ${stats.missedCrates.length - 10} more* ${empties}|`
-      );
+      lines.push(`| *... ${stats.missedCrates.length - 10} more* ${empties}|`);
     }
     lines.push("");
     lines.push("</details>");
@@ -78403,8 +78614,7 @@ async function postOrUpdateComment(body, token) {
 
   // Only post on pull requests
   const prNumber =
-    context.payload.pull_request?.number ||
-    context.issue?.number;
+    context.payload.pull_request?.number || context.issue?.number;
   if (!prNumber) {
     core.info("Not a PR context, skipping comment");
     return;
@@ -78422,9 +78632,7 @@ async function postOrUpdateComment(body, token) {
     per_page: 100,
   });
 
-  const existing = comments.find(
-    (c) => c.body && c.body.includes(marker)
-  );
+  const existing = comments.find((c) => c.body && c.body.includes(marker));
 
   if (existing) {
     await octokit.rest.issues.updateComment({
@@ -78453,6 +78661,125 @@ function labelHeading(markdown, label) {
   return markdown.replace(re, `$1 — ${label}$2`);
 }
 
+/** The action clears Kache's event and transfer logs immediately before the
+ * build, so the report rows describe this job even though Kache's generic CLI
+ * labels the maximum lookback as "last 24h". Keep the persistent-store section
+ * as a snapshot, but make the event window truthful for Actions consumers. */
+function labelCurrentJobWindow(markdown) {
+  return markdown.replace(
+    /^(\|\s*Window\s*\|\s*)last 24h(\s*\|)$/m,
+    "$1current job$2",
+  );
+}
+
+/** Quote a value as a TOML basic string. JSON string escaping emits only
+ *  escapes (\" \\ \n \t \uXXXX) that are also valid in TOML basic strings. */
+function tomlString(value) {
+  return JSON.stringify(String(value));
+}
+
+/** Render the action-owned config that carries the S3 remote to the daemon.
+ *  Kache v0.15+ deliberately strips KACHE_S3_* from the daemon it spawns
+ *  (kunobi-ninja/kache#706): a daemon outlives the build that starts it, so an
+ *  inherited remote would depend on which build won the startup race. The
+ *  supported channel is the config file the daemon watches — this renders it.
+ *  Credentials are deliberately absent: the daemon inherits the masked
+ *  credential env vars, and this file must stay safe to persist on shared
+ *  runners. */
+function renderRemoteConfigToml({ bucket, region, prefix, endpoint, readonly }) {
+  const lines = [
+    "# Written by kunobi-ninja/kache-action. The kache daemon does not inherit",
+    "# KACHE_S3_* from the build environment (kunobi-ninja/kache#706), so the",
+    "# remote lives here, in the config file the daemon watches.",
+    "# Credentials stay in masked environment variables, never in this file.",
+  ];
+  if (readonly) {
+    lines.push("[cache]", "remote_readonly = true", "");
+  }
+  lines.push(
+    "[cache.remote]",
+    'type = "s3"',
+    `bucket = ${tomlString(bucket)}`,
+    `region = ${tomlString(region)}`,
+    `prefix = ${tomlString(prefix)}`,
+  );
+  if (endpoint) {
+    lines.push(`endpoint = ${tomlString(endpoint)}`);
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+/** Deterministic config location tied to the selected store: the cache-dir
+ *  root already holds kache's databases, and a daemon surviving into the next
+ *  job (shared runners, node-cache mode) keeps watching the same file. */
+function remoteConfigPath(cacheDir) {
+  return path.join(cacheDir, "kache-action.toml");
+}
+
+/** Atomically materialize the S3 remote where the daemon will read it, and
+ *  return the path to export as KACHE_CONFIG. Write-then-rename so a daemon
+ *  polling the file never observes a half-written config; an identical
+ *  existing file is left untouched so concurrent jobs sharing a store don't
+ *  churn the daemon's config watcher. The temp name carries random bytes, not
+ *  just a PID — PIDs collide across containers sharing a mounted store. */
+function writeRemoteConfig(cacheDir, remote, fsApi = fs) {
+  const target = remoteConfigPath(cacheDir);
+  const content = renderRemoteConfigToml(remote);
+  fsApi.mkdirSync(cacheDir, { recursive: true });
+  try {
+    if (fsApi.readFileSync(target, "utf8") === content) return target;
+  } catch {
+    // Missing or unreadable: fall through to the write.
+  }
+  const tmp = `${target}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  fsApi.writeFileSync(tmp, content, { mode: 0o600 });
+  fsApi.renameSync(tmp, target);
+  return target;
+}
+
+/** The `Remote:` line kache renders for an S3 remote — `describe()` in
+ *  src/config.rs — used to check the daemon picked up OUR remote, not merely
+ *  some remote (a stale KACHE_CONFIG could point anywhere). */
+function expectedRemoteDescription({ bucket, prefix }) {
+  return prefix ? `s3://${bucket}/${prefix}` : `s3://${bucket}`;
+}
+
+/** Read the daemon's effective remote from `kache stats` output.
+ *  Returns ok: true (the expected remote is active), false (daemon offline,
+ *  local-only, misconfigured, or on a different remote), or null (output not
+ *  recognized or daemon didn't report its state — older kache; warn only). */
+function daemonRemoteFromStats(statsOutput, expectedRemote) {
+  const text = statsOutput || "";
+  if (/^Daemon:\s*offline/m.test(text)) {
+    return { ok: false, detail: "daemon offline" };
+  }
+  const match = /^Remote:\s*(.+)$/m.exec(text);
+  if (!match) {
+    return { ok: null, detail: "no Remote line in `kache stats` output" };
+  }
+  const detail = match[1].trim();
+  if (detail.includes("[client config")) {
+    // Older daemon that doesn't report effective config: the line reflects
+    // this process, not the daemon, so nothing is proven either way.
+    return { ok: null, detail };
+  }
+  if (
+    detail.startsWith("not configured") ||
+    detail.startsWith("MISCONFIGURED") ||
+    detail.startsWith("local-only")
+  ) {
+    return { ok: false, detail };
+  }
+  if (expectedRemote && detail !== expectedRemote) {
+    return {
+      ok: false,
+      detail: `daemon remote is ${detail}, expected ${expectedRemote}`,
+    };
+  }
+  return { ok: true, detail };
+}
+
 /** Check if caching is disabled via [no-cache] in the PR description */
 function isNoCacheRequested() {
   const context = github.context;
@@ -78472,8 +78799,19 @@ module.exports = {
   runKache,
   isS3Configured,
   useGitHubCache,
+  isNodeCacheEnabled,
+  isForkPullRequest,
+  wrapCppCompiler,
+  getCppCompilerEnv,
+  getCmakeLauncherEnv,
+  hostTargetTriple,
   getCacheDir,
   getCacheDirFor,
+  checkNodeCacheStore,
+  nodeCacheFallbackDir,
+  getRuntimeDir,
+  daemonStatusUsesRuntimeDir,
+  hasUnsafeEnvOnlyDaemonVersion,
   buildCacheKey,
   restoreCache,
   saveCache,
@@ -78486,9 +78824,16 @@ module.exports = {
   buildStatsMarkdown,
   postOrUpdateComment,
   isNoCacheRequested,
+  tomlString,
+  renderRemoteConfigToml,
+  remoteConfigPath,
+  writeRemoteConfig,
+  expectedRemoteDescription,
+  daemonRemoteFromStats,
   jobLabel,
   commentMarker,
   labelHeading,
+  labelCurrentJobWindow,
 };
 
 
@@ -120496,10 +120841,23 @@ const {
   runKache,
   isS3Configured,
   useGitHubCache,
+  isNodeCacheEnabled,
+  isForkPullRequest,
+  getCacheDir,
+  checkNodeCacheStore,
+  nodeCacheFallbackDir,
+  getRuntimeDir,
+  daemonStatusUsesRuntimeDir,
+  hasUnsafeEnvOnlyDaemonVersion,
   restoreCache,
   clearEventLog,
   clearTransferLog,
   isNoCacheRequested,
+  getCppCompilerEnv,
+  getCmakeLauncherEnv,
+  writeRemoteConfig,
+  expectedRemoteDescription,
+  daemonRemoteFromStats,
 } = __nccwpck_require__(95804);
 
 async function run() {
@@ -120521,7 +120879,9 @@ async function run() {
       version = await getLatestVersion(token);
     }
     if (!version) {
-      core.warning("No kache release found — skipping cache setup (bootstrapping mode)");
+      core.warning(
+        "No kache release found — skipping cache setup (bootstrapping mode)",
+      );
       return;
     }
     if (!version.startsWith("v")) version = `v${version}`;
@@ -120537,7 +120897,9 @@ async function run() {
       try {
         archivePath = await downloadAndVerify(version, target);
       } catch (err) {
-        core.warning(`Failed to download kache ${version} — skipping cache setup (binary not yet available): ${err.message}`);
+        core.warning(
+          `Failed to download kache ${version} — skipping cache setup (binary not yet available): ${err.message}`,
+        );
         return;
       }
       // Windows releases ship as .zip, every other platform as .tar.gz.
@@ -120567,6 +120929,75 @@ async function run() {
     // This ensures kache upgrades invalidate stale caches (GH cache is immutable).
     core.exportVariable("KACHE_VERSION", version);
 
+    // Keep kache itself and the action's restore/save paths aligned. This also
+    // lets ephemeral runners place the store beside the build tree so reflinks
+    // do not cross filesystem boundaries.
+    let cacheDir = getCacheDir();
+    let nodeCache = isNodeCacheEnabled();
+    if (
+      nodeCache &&
+      !core.getInput("cache-dir") &&
+      !process.env.KACHE_CACHE_DIR
+    ) {
+      throw new Error(
+        "node-cache requires an explicit cache-dir mounted only into the trusted runner pool",
+      );
+    }
+    if (nodeCache && os.platform() !== "linux") {
+      throw new Error(
+        "node-cache currently supports Linux ephemeral runners only",
+      );
+    }
+    if (nodeCache && isForkPullRequest()) {
+      throw new Error("node-cache is forbidden for pull requests from forks");
+    }
+    core.exportVariable("KACHE_CACHE_DIR", cacheDir);
+    core.exportVariable("KACHE_EFFECTIVE_CACHE_DIR", cacheDir);
+    core.info(`KACHE_CACHE_DIR=${cacheDir}`);
+    const runtimeDir = getRuntimeDir();
+    if (runtimeDir) {
+      if (nodeCache && path.resolve(runtimeDir) === path.resolve(cacheDir)) {
+        throw new Error(
+          "runtime-dir must differ from cache-dir in node-cache mode",
+        );
+      }
+      core.exportVariable("KACHE_RUNTIME_DIR", runtimeDir);
+      core.info(`KACHE_RUNTIME_DIR=${runtimeDir}`);
+    }
+    let runtimeSupported = false;
+    if (runtimeDir && !process.env.KACHE_SOCKET_PATH) {
+      const status = await runKache(["daemon", "status"]);
+      runtimeSupported = daemonStatusUsesRuntimeDir(status, runtimeDir);
+    }
+    if (nodeCache) {
+      if (process.env.KACHE_SOCKET_PATH) {
+        throw new Error(
+          "node-cache does not accept KACHE_SOCKET_PATH because it would mask the runtime-directory compatibility check",
+        );
+      }
+      const health = checkNodeCacheStore(cacheDir);
+      if (!health.ok || !runtimeSupported) {
+        const reason = health.ok
+          ? "the installed Kache release does not honor KACHE_RUNTIME_DIR"
+          : health.reason;
+        cacheDir = nodeCacheFallbackDir();
+        nodeCache = false;
+        core.warning(
+          `Trusted node-local cache unavailable (${reason}); falling back to job-local cache with ordinary remote v3 behavior`,
+        );
+        core.exportVariable("KACHE_CACHE_DIR", cacheDir);
+        core.exportVariable("KACHE_EFFECTIVE_CACHE_DIR", cacheDir);
+        core.info(`KACHE_CACHE_DIR=${cacheDir}`);
+      } else {
+        core.info(
+          "Trusted node-local cache enabled; GitHub Actions cache restore/save is disabled",
+        );
+      }
+    }
+    // Register cleanup after the job-private runtime is known, but before any
+    // later operation can start a daemon and fail.
+    core.saveState("node-cache", nodeCache ? "true" : "false");
+
     // Export S3 env vars if configured
     const s3Vars = {
       "s3-bucket": "KACHE_S3_BUCKET",
@@ -120593,6 +121024,26 @@ async function run() {
       core.exportVariable("KACHE_CACHE_EXECUTABLES", "1");
     }
 
+    // Opt-in C/C++ object caching. Preserve an explicitly configured real
+    // compiler and otherwise use kache's supported platform defaults.
+    if (core.getBooleanInput("cache-c-cpp")) {
+      const compilerEnv = {
+        ...getCppCompilerEnv(os.platform(), process.env),
+        ...getCmakeLauncherEnv(kacheBin, process.env),
+      };
+      for (const [name, value] of Object.entries(compilerEnv)) {
+        core.exportVariable(name, value);
+      }
+      const exported = Object.keys(compilerEnv).filter(
+        (n) => n !== "CC_KNOWN_WRAPPER_CUSTOM",
+      );
+      core.info(
+        exported.length
+          ? `C/C++ caching enabled via ${exported.join(", ")}`
+          : "C/C++ caching enabled via RUSTC_WRAPPER (the cc crate wraps the compiler it selects, cross targets included)",
+      );
+    }
+
     // Max local store size before LRU eviction (applies regardless of backend)
     const maxSize = core.getInput("max-size");
     if (maxSize) {
@@ -120602,24 +121053,62 @@ async function run() {
 
     // Restore cache: S3 (daemon auto-prefetches from manifest), sync (legacy), or GitHub Actions cache
     const s3 = isS3Configured();
-    const ghCache = useGitHubCache();
-
-    // Warn when kache provides limited or no value in CI
-    if (!s3 && !ghCache) {
-      core.warning(
-        "kache: no S3 remote configured and GitHub Actions cache is disabled — " +
-        "skipping RUSTC_WRAPPER. Without persistent storage, kache adds overhead " +
-        "but provides no caching benefit in CI. Configure s3-bucket or enable " +
-        "github-cache to use kache."
+    const ghCache = useGitHubCache(nodeCache);
+    const saveCacheEnabled = core.getBooleanInput("save-cache");
+    if (s3 && hasUnsafeEnvOnlyDaemonVersion(version) && !runtimeSupported) {
+      throw new Error(
+        "Kache 0.15.0 cannot safely inherit an environment-only S3 remote in its background daemon; use Kache 0.15.1 or newer",
       );
-      return;
+    }
+    core.saveState("stop-daemon", s3 && runtimeDir ? "true" : "false");
+
+    // Keep S3 consumers genuinely read-only: the daemon normally uploads
+    // artifacts during the build, before the post step gets a chance to skip.
+    if (s3 && !saveCacheEnabled) {
+      core.exportVariable("KACHE_REMOTE_READONLY", "1");
+      core.info("Remote cache writes disabled (save-cache: false)");
+    }
+
+    // The daemon deliberately does not inherit KACHE_S3_* (kache#706), so an
+    // env-only remote leaves it local-only. Materialize the remote in the
+    // config file the daemon watches, before anything below can start one.
+    // Credentials stay in the masked env vars exported above.
+    const s3Remote = s3
+      ? {
+          bucket: core.getInput("s3-bucket"),
+          region: core.getInput("s3-region") || "us-east-1",
+          prefix: core.getInput("s3-prefix") || "artifacts",
+          endpoint: core.getInput("s3-endpoint") || undefined,
+          readonly: !saveCacheEnabled,
+        }
+      : null;
+    if (s3) {
+      if (process.env.KACHE_CONFIG) {
+        core.warning(
+          `KACHE_CONFIG is already set (${process.env.KACHE_CONFIG}); not overriding it. ` +
+            "The daemon only uses the S3 remote if that file declares [cache.remote]; " +
+            "the verification below fails the job if the daemon's remote diverges from the s3-* inputs.",
+        );
+      } else {
+        const configPath = writeRemoteConfig(cacheDir, s3Remote);
+        core.exportVariable("KACHE_CONFIG", configPath);
+        core.info(`KACHE_CONFIG=${configPath} ([cache.remote] materialized for the daemon)`);
+      }
+    }
+
+    // Local-only caching is useful when multiple steps share the same runner,
+    // even when no persistent backend is configured.
+    if (!s3 && !ghCache) {
+      core.info(
+        "No persistent cache backend configured — using the local kache store only",
+      );
     }
     if (!s3 && ghCache) {
       core.warning(
         "kache: no S3 remote configured — falling back to GitHub Actions cache. " +
-        "This provides basic caching but S3/R2 is recommended for best performance " +
-        "(faster restore, async uploads, cross-branch sharing). " +
-        "See: https://github.com/kunobi-ninja/kache#remote-cache"
+          "This provides basic caching but S3/R2 is recommended for best performance " +
+          "(faster restore, async uploads, cross-branch sharing). " +
+          "See: https://github.com/kunobi-ninja/kache#remote-cache",
       );
     }
 
@@ -120635,7 +121124,8 @@ async function run() {
       const namespace = core.getInput("namespace") || manifestKey;
       if (namespace) core.exportVariable("KACHE_NAMESPACE", namespace);
       const minMs = core.getInput("min-compile-ms");
-      if (minMs && minMs !== "1000") core.exportVariable("KACHE_MIN_COMPILE_MS", minMs);
+      if (minMs && minMs !== "1000")
+        core.exportVariable("KACHE_MIN_COMPILE_MS", minMs);
       const warm = core.getInput("warm") !== "false";
       if (!warm) core.exportVariable("KACHE_MIN_COMPILE_MS", "999999999");
     }
@@ -120656,12 +121146,34 @@ async function run() {
     if (s3) {
       core.info("Starting kache daemon for early prefetch...");
       await runKache(["daemon", "start"]);
+      // A daemon that silently came up local-only is the failure this action
+      // exists to prevent — every compile would be a remote miss. A surviving
+      // daemon may still be reloading the config it watches, so give it a few
+      // polls before concluding it really lacks our remote. Fail loudly then.
+      const expected = expectedRemoteDescription(s3Remote);
+      let remote;
+      for (let attempt = 0; ; attempt++) {
+        remote = daemonRemoteFromStats(await runKache(["stats"]), expected);
+        if (remote.ok !== false || attempt >= 2) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+      if (remote.ok === false) {
+        throw new Error(
+          `kache daemon is running without the configured S3 remote (${remote.detail}); ` +
+            "refusing to continue with a silently cold cache",
+        );
+      } else if (remote.ok === null) {
+        core.warning(`Could not verify the daemon's effective remote: ${remote.detail}`);
+      } else {
+        core.info(`Daemon remote verified: ${remote.detail}`);
+      }
     }
 
     // Save state for post step
     core.saveState("start-time", Date.now().toString());
     core.saveState("s3-configured", s3 ? "true" : "false");
     core.saveState("gh-cache", ghCache ? "true" : "false");
+    core.saveState("save-cache", saveCacheEnabled ? "true" : "false");
     core.saveState("kache-version", version);
   } catch (error) {
     core.setFailed(error.message);

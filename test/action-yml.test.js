@@ -17,6 +17,16 @@ function declaredInputs() {
   return new Set([...block.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)].map((m) => m[1]));
 }
 
+function inputDefinition(name) {
+  const yml = fs
+    .readFileSync(path.join(ROOT, "action.yml"), "utf8")
+    .replace(/\r\n/g, "\n");
+  const match = yml.match(
+    new RegExp(`^  ${name}:\\n((?: {4}.*\\n?)*)`, "m")
+  );
+  return match?.[1] || "";
+}
+
 function usedInputLiterals() {
   const srcDir = path.join(ROOT, "src");
   const used = new Map(); // name -> file it appears in
@@ -52,4 +62,36 @@ test("every getInput literal in src is declared in action.yml", () => {
       .map(([n, f]) => `"${n}" (${f})`)
       .join(", ")}`
   );
+});
+
+test("cache saving and job summaries are opt-out by default", () => {
+  assert.match(inputDefinition("save-cache"), /^ {4}default: "true"$/m);
+  assert.match(inputDefinition("job-summary"), /^ {4}default: "true"$/m);
+});
+
+test("C/C++ caching is opt-in by default", () => {
+  assert.match(inputDefinition("cache-c-cpp"), /^ {4}default: "false"$/m);
+});
+
+test("cache-dir is optional and has no platform-specific default", () => {
+  const definition = inputDefinition("cache-dir");
+  assert.match(definition, /^ {4}required: false$/m);
+  assert.doesNotMatch(definition, /^ {4}default:/m);
+});
+
+test("node-cache is explicit and runtime-dir stays optional", () => {
+  assert.match(inputDefinition("node-cache"), /^ {4}default: "false"$/m);
+  assert.match(inputDefinition("runtime-dir"), /^ {4}required: false$/m);
+  assert.doesNotMatch(inputDefinition("runtime-dir"), /^ {4}default:/m);
+});
+
+test("no input description contains an expression (metadata context cannot resolve runner.* and would brick parsing)", () => {
+  const yml = fs.readFileSync(path.join(ROOT, "action.yml"), "utf8");
+  const inputsStart = yml.indexOf("\ninputs:");
+  const runsStart = yml.indexOf("\nruns:");
+  const inputsBlock = yml.slice(inputsStart, runsStart);
+  const offenders = [...inputsBlock.matchAll(/description:.*\$\{\{([^}]*)\}/g)].map(
+    (m) => m[1].trim()
+  );
+  assert.deepEqual(offenders, [], `expressions found in input descriptions: ${offenders.join(", ")}`);
 });

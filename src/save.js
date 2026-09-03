@@ -8,9 +8,11 @@ const {
   postOrUpdateComment,
   jobLabel,
   labelHeading,
+  labelCurrentJobWindow,
 } = require("./utils");
 
 async function run() {
+  const stopDaemon = core.getState("stop-daemon") === "true";
   try {
     // Skip post step if [no-cache] was detected during setup
     if (core.getState("no-cache") === "true") {
@@ -20,9 +22,12 @@ async function run() {
 
     const s3Configured = core.getState("s3-configured") === "true";
     const ghCache = core.getState("gh-cache") === "true";
+    const saveCacheEnabled = core.getState("save-cache") !== "false";
 
     // Push cache: S3 or GitHub Actions cache
-    if (s3Configured) {
+    if (!saveCacheEnabled) {
+      core.info("Cache saving disabled (save-cache: false)");
+    } else if (s3Configured) {
       // Save manifest first — records which keys were used + cost data for next warm
       const saveArgs = ["save-manifest"];
       const manifestKey = core.getInput("manifest-key");
@@ -47,7 +52,7 @@ async function run() {
     try {
       const md = await runKache(["report", "--format", "github", "--since", "24h"]);
       if (md && md.trim() && md.includes(REPORT_HEADING)) {
-        reportMarkdown = md.trim();
+        reportMarkdown = labelCurrentJobWindow(md.trim());
       }
     } catch {
       // Older kache without report/github format — fall back to legacy
@@ -117,22 +122,42 @@ async function run() {
       core.info("PR comment disabled (pr-comment: false)");
     }
 
-    // Write job summary (always, even outside PRs).
-    // commentBody from `kache report` already carries its own
-    // "### kache build cache" title, so only add a heading for the
-    // legacy fallback below to avoid a double title.
-    let summary = core.summary;
-    if (commentBody) {
-      summary = summary.addRaw(commentBody).addRaw("\n");
-    } else {
-      summary = summary
-        .addHeading("Kache Build Cache", 2)
-        .addRaw(`**Backend:** ${backend} | **Duration:** ${duration}s\n\n`);
+    // Write the job summary unless explicitly disabled. commentBody from
+    // `kache report` already carries its own "### kache build cache" title,
+    // so only add a heading for the legacy fallback.
+    let jobSummaryEnabled = true;
+    try {
+      jobSummaryEnabled = core.getBooleanInput("job-summary");
+    } catch {
+      core.warning(
+        "Invalid job-summary value (expected true/false) — defaulting to true"
+      );
     }
-    await summary.write();
+    if (!jobSummaryEnabled) {
+      core.info("Job summary disabled (job-summary: false)");
+    } else {
+      let summary = core.summary;
+      if (commentBody) {
+        summary = summary.addRaw(commentBody).addRaw("\n");
+      } else {
+        summary = summary
+          .addHeading("Kache Build Cache", 2)
+          .addRaw(`**Backend:** ${backend} | **Duration:** ${duration}s\n\n`);
+      }
+      await summary.write();
+    }
   } catch (error) {
     // Post step should not fail the build
     core.warning(`kache post step failed: ${error.message}`);
+  } finally {
+    if (stopDaemon) {
+      try {
+        core.info("Stopping job-scoped kache daemon...");
+        await runKache(["daemon", "stop"]);
+      } catch (error) {
+        core.warning(`Failed to stop job-scoped kache daemon: ${error.message}`);
+      }
+    }
   }
 }
 

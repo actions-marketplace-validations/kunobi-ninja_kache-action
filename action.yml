@@ -30,8 +30,26 @@ inputs:
     description: "Cache bin/dylib/proc-macro outputs"
     required: false
     default: "false"
+  cache-c-cpp:
+    description: "Cache supported C/C++ object compiles by wrapping CC and CXX. Disabled by default."
+    required: false
+    default: "false"
   github-cache:
     description: "Use GitHub Actions cache for the local kache store (used when S3 is not configured)"
+    required: false
+    default: "true"
+  cache-dir:
+    description: "Local kache store directory. Point it at a RUNNER_TEMP subpath (e.g. RUNNER_TEMP/kache) when the store must share a filesystem with the build workspace."
+    required: false
+  node-cache:
+    description: "On Linux ephemeral runners, reuse cache-dir as a trusted node-local store across jobs. Requires an explicit cache-dir mounted only into one trusted runner pool; disables GitHub Actions cache persistence."
+    required: false
+    default: "false"
+  runtime-dir:
+    description: "Job-scoped kache runtime directory for sockets, locks, logs, events, and build-session state. In GitHub Actions this defaults under runner.temp for every job."
+    required: false
+  save-cache:
+    description: "Save cache changes after the build. Set false for restore-only jobs. With S3, this also disables remote uploads."
     required: false
     default: "true"
   cache-key-prefix:
@@ -63,7 +81,11 @@ inputs:
     required: false
     default: ${{ github.token }}
   pr-comment:
-    description: "Post/update a sticky PR comment with cache stats. The job summary is always written regardless."
+    description: "Post/update a sticky PR comment with cache stats."
+    required: false
+    default: "true"
+  job-summary:
+    description: "Write cache stats to the GitHub Actions job summary."
     required: false
     default: "true"
   max-size:
